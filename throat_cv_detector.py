@@ -9,6 +9,14 @@ WHITE_RANGE = (np.array([0, 0, 180]), np.array([180, 60, 255]))
 MIN_WHITE_SPOT_AREA = 15
 MAX_WHITE_SPOT_AREA_RATIO = 0.25  
 
+def _odd(n) -> int:
+    """Bulatkan ke integer ganjil terdekat ke atas (kernel OpenCV harus ganjil)."""
+    n = int(round(n))
+    if n < 1:
+        n = 1
+    return n if n % 2 == 1 else n + 1
+
+
 def _pil_to_bgr(pil_image: Image.Image) -> np.ndarray:
     rgb = np.array(pil_image.convert("RGB"))
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -93,6 +101,93 @@ def detect_white_spots(bgr_image: np.ndarray, roi_mask: np.ndarray = None):
 
     return spot_count, spot_area_percent, clean_white_mask, valid_contours
 
+def detect_relative_pale_regions(bgr_image: np.ndarray, roi_mask: np.ndarray = None,
+                                  percentile: float = 83.0,
+                                  min_blob_area_ratio: float = 0.0008):
+    """
+    Deteksi area 'pucat/putih' secara RELATIF terhadap jaringan sekitarnya di foto
+    itu sendiri — bukan threshold warna absolut seperti detect_white_spots().
+
+    PENTING (hasil eksperimen): pendekatan ini basisnya adalah ranking piksel
+    ter-pucat DALAM satu foto, jadi secara matematis dia akan SELALU menandai
+    kira-kira (100 - percentile)% piksel paling pucat di ROI, baik foto itu
+    "sakit" maupun "normal". Artinya persentase yang dikembalikan TIDAK bisa
+    dipakai sebagai angka pembeda otomatis (tidak seperti redness_percent yang
+    terbukti diskriminatif). Fungsi ini HANYA untuk layer visual tambahan yang
+    membantu mata manusia melihat area kontras-pucat yang mencolok di foto —
+    JANGAN dipakai sebagai kriteria di _heuristic_verdict / classify_from_cv.
+
+    Cara kerja:
+    1. Pre-smoothing (median blur) untuk membuang tekstur pembuluh darah halus,
+       supaya baseline lokal tidak ikut "melihat" urat-urat kecil sebagai kontras.
+    2. Baseline lokal = Gaussian blur besar dari citra yang sudah di-pre-smooth.
+       Kernel blur & pre-smoothing dibuat PROPORSIONAL ke diagonal gambar (bukan
+       angka piksel tetap), supaya konsisten di foto 480px maupun 842px.
+    3. Piksel ditandai "pucat" kalau value-nya lebih terang DAN/ATAU saturation-nya
+       lebih rendah dibanding baseline lokal di titik itu (delta terhadap sekitarnya,
+       bukan terhadap angka absolut -> otomatis menyesuaikan pencahayaan tiap foto).
+    4. Threshold pakai percentile dalam ROI (default 83 -> ambil ~17% piksel
+       paling pucat), bukan cutoff HSV tetap.
+    5. Morphological cleaning + filter luas blob minimum, supaya hasilnya berupa
+       area pucat yang cukup besar/kasar, bukan noise piksel-piksel lepas yang
+       masih mengikuti tekstur pembuluh darah.
+
+    Return: (mask_pucat_bersih, persentase_luas_pucat_relatif)
+    """
+    h, w = bgr_image.shape[:2]
+    diag = float(np.sqrt(h * h + w * w))
+
+    # 1. Pre-smoothing proporsional ke ukuran gambar, buang tekstur halus
+    pre_smooth_k = min(_odd(diag * 0.012), 25)  # dibatasi 25 supaya tetap cepat
+    pre_smoothed = cv2.medianBlur(bgr_image, pre_smooth_k)
+
+    hsv = cv2.cvtColor(pre_smoothed, cv2.COLOR_BGR2HSV).astype(np.float32)
+    s_channel = hsv[:, :, 1]
+    v_channel = hsv[:, :, 2]
+
+    # 2. Baseline lokal: Gaussian blur besar, kernel proporsional ke diagonal gambar
+    blur_k = _odd(diag * 0.07)
+    baseline_s = cv2.GaussianBlur(s_channel, (blur_k, blur_k), 0)
+    baseline_v = cv2.GaussianBlur(v_channel, (blur_k, blur_k), 0)
+
+    # 3. Delta relatif terhadap baseline lokal (bukan angka absolut)
+    delta_v = v_channel - baseline_v   # positif = lebih terang dari sekitarnya
+    delta_s = baseline_s - s_channel   # positif = lebih rendah saturasi dari sekitarnya
+    pale_score = delta_v + delta_s     # skor gabungan, bobot value:saturasi = 1:1
+
+    roi_bool = (roi_mask > 0) if roi_mask is not None else np.ones((h, w), dtype=bool)
+    scores_in_roi = pale_score[roi_bool]
+    if scores_in_roi.size == 0:
+        return np.zeros((h, w), dtype=np.uint8), 0.0
+
+    # 4. Cutoff berbasis percentile relatif terhadap foto itu sendiri
+    cutoff = np.percentile(scores_in_roi, percentile)
+    pale_mask = np.zeros((h, w), dtype=np.uint8)
+    pale_mask[(pale_score >= cutoff) & roi_bool] = 255
+
+    # 5a. Bersihkan noise piksel lepas + gabungkan area berdekatan
+    pale_mask = cv2.morphologyEx(pale_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    close_k = _odd(diag * 0.012)
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
+    pale_mask = cv2.morphologyEx(pale_mask, cv2.MORPH_CLOSE, close_kernel)
+
+    # 5b. Buang blob yang masih terlalu kecil (sisa tekstur, bukan area pucat nyata)
+    roi_area = np.count_nonzero(roi_bool)
+    min_blob_area = max(20, roi_area * min_blob_area_ratio)
+
+    contours, _ = cv2.findContours(pale_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    clean_mask = np.zeros_like(pale_mask)
+    kept_area = 0
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area >= min_blob_area:
+            cv2.drawContours(clean_mask, [c], -1, 255, thickness=cv2.FILLED)
+            kept_area += area
+
+    pale_area_percent = (kept_area / roi_area) * 100 if roi_area > 0 else 0.0
+    return clean_mask, pale_area_percent
+
+
 def smooth_mask_for_display(mask: np.ndarray, close_kernel_size: int = 21) -> np.ndarray:
     """Haluskan mask HANYA untuk tampilan overlay: gabungkan bercak-bercak yang
     berdekatan jadi satu area yang nyambung (closing kernel besar), lalu buang
@@ -105,10 +200,16 @@ def smooth_mask_for_display(mask: np.ndarray, close_kernel_size: int = 21) -> np
     return smoothed
 
 def make_overlay(bgr_image: np.ndarray, red_mask: np.ndarray, white_mask: np.ndarray,
-                  white_contours=None, smooth_red: bool = True) -> np.ndarray:
+                  white_contours=None, smooth_red: bool = True,
+                  relative_pale_mask: np.ndarray = None) -> np.ndarray:
     """Visualisasi: area merah dioverlay semi-transparan merah, bercak putih dilingkari kuning.
     smooth_red=True (default): area merah digabung dulu (lihat smooth_mask_for_display) supaya
-    tampilannya solid/nyambung, bukan bercak-bercak kecil mengikuti tekstur pembuluh darah."""
+    tampilannya solid/nyambung, bukan bercak-bercak kecil mengikuti tekstur pembuluh darah.
+
+    relative_pale_mask (opsional): hasil detect_relative_pale_regions(), digambar sebagai
+    OUTLINE CYAN TIPIS SAJA — sengaja dibuat visual berbeda dari merah (eritema, verdict)
+    dan kuning (bercak putih absolut, verdict). Ini murni referensi tambahan untuk mata
+    manusia ("area kontras-pucat di foto ini"), TIDAK merepresentasikan bagian dari verdict."""
     overlay = bgr_image.copy()
 
     display_red_mask = smooth_mask_for_display(red_mask) if smooth_red else red_mask
@@ -119,6 +220,10 @@ def make_overlay(bgr_image: np.ndarray, red_mask: np.ndarray, white_mask: np.nda
     overlay[red_alpha_mask] = cv2.addWeighted(
         bgr_image, 0.5, red_layer, 0.5, 0
     )[red_alpha_mask]
+
+    if relative_pale_mask is not None:
+        pale_contours, _ = cv2.findContours(relative_pale_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(overlay, pale_contours, -1, (255, 255, 0), 1)  # cyan tipis, BGR
 
     if white_contours:
         cv2.drawContours(overlay, white_contours, -1, (0, 255, 255), 2)  # kuning, BGR
@@ -150,16 +255,25 @@ def analyze_throat_cv(pil_image: Image.Image, use_center_roi: bool = True) -> di
 
     redness_percent, red_mask = detect_redness(bgr, roi_mask)
     spot_count, spot_area_percent, white_mask, contours = detect_white_spots(bgr, roi_mask)
-    overlay_bgr = make_overlay(bgr, red_mask, white_mask, contours)
+
+    # Layer visual tambahan (percentile-based, relatif per-foto). TIDAK dipakai di
+    # _heuristic_verdict / classify_from_cv — lihat catatan di detect_relative_pale_regions().
+    relative_pale_mask, relative_pale_area_pct = detect_relative_pale_regions(bgr, roi_mask)
+
+    overlay_bgr = make_overlay(bgr, red_mask, white_mask, contours,
+                                relative_pale_mask=relative_pale_mask)
 
     return {
         "redness_percent": round(redness_percent, 2),
         "white_spot_count": spot_count,
         "white_spot_area_pct": round(spot_area_percent, 2),
+        # Info tambahan, murni untuk referensi visual manusia — bukan kriteria verdict.
+        "relative_pale_area_pct": round(relative_pale_area_pct, 2),
         "overlay_image": _bgr_to_pil(overlay_bgr),
         "verdict": _heuristic_verdict(redness_percent, spot_count, spot_area_percent),
         "red_mask_image": Image.fromarray(red_mask),
         "white_mask_image": Image.fromarray(white_mask),
+        "relative_pale_mask_image": Image.fromarray(relative_pale_mask),
         "roi_mask_image": Image.fromarray(roi_mask) if roi_mask is not None else None,
     }
 

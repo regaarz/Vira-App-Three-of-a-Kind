@@ -8,19 +8,42 @@ from datetime import datetime
 
 from throat_cv_detector import analyze_throat_cv
 
-st.set_page_config(page_title="HITOSH", page_icon=":microbe:", layout="wide")
+st.set_page_config(page_title="VIRA", page_icon=":microbe:", layout="wide")
 REDNESS_THRESHOLD_PERCENT = 35
 
-SPOT_COUNT_THRESHOLD = None
-SPOT_AREA_THRESHOLD_PERCENT = None
+# Sinyal kedua yang independen dari redness: bercak putih (absolut, dari
+# detect_white_spots() / WHITE_RANGE S<=60 — bukan layer pucat-relatif yang
+# visual-only). Ambang ini sama dengan yang sudah dipakai di
+# throat_cv_detector._heuristic_verdict, dan konsisten dengan kalibrasi awal
+# (foto bercak jelas ~5.4% luas & multipel bercak, foto normal ~2-3%).
+SPOT_COUNT_THRESHOLD = 3
+SPOT_AREA_THRESHOLD_PERCENT = 3.0
 
 
 def classify_from_cv(cv_result: dict):
-    """Tentukan status 'terindikasi'/'tidak'. Saat ini murni dari redness_percent
-    (lihat catatan kalibrasi di atas soal kenapa bercak putih belum dipakai)."""
+    """Tentukan status 'terindikasi'/'tidak'. Dua sinyal independen, cukup salah
+    satu terpenuhi:
+    - kemerahan tinggi (redness_percent > REDNESS_THRESHOLD_PERCENT), ATAU
+    - bercak putih signifikan (jumlah >= SPOT_COUNT_THRESHOLD ATAU luas area
+      > SPOT_AREA_THRESHOLD_PERCENT).
+    Sebelumnya fungsi ini cuma mengecek redness_percent, jadi foto dengan
+    bercak putih/eksudat banyak tapi redness masih di bawah ambang (mis. 27%)
+    salah dinyatakan 'tidak terindikasi'. Catatan: ini beda dari layer pucat-
+    relatif (relative_pale_area_pct) yang tetap visual-only, TIDAK dipakai di sini."""
     reasons = []
     if cv_result["redness_percent"] > REDNESS_THRESHOLD_PERCENT:
         reasons.append(f"kemerahan {cv_result['redness_percent']}% (di atas ambang {REDNESS_THRESHOLD_PERCENT}%)")
+
+    if cv_result["white_spot_count"] >= SPOT_COUNT_THRESHOLD:
+        reasons.append(
+            f"bercak putih multipel: {cv_result['white_spot_count']} bercak "
+            f"(≥ ambang {SPOT_COUNT_THRESHOLD})"
+        )
+    elif cv_result["white_spot_area_pct"] > SPOT_AREA_THRESHOLD_PERCENT:
+        reasons.append(
+            f"luas bercak putih {cv_result['white_spot_area_pct']}% "
+            f"(di atas ambang {SPOT_AREA_THRESHOLD_PERCENT}%)"
+        )
 
     indicated = len(reasons) > 0
     return indicated, reasons
@@ -338,9 +361,14 @@ def main():
                 st.markdown("**Detail pengukuran:**")
                 col_m1, col_m2, col_m3 = st.columns(3)
                 col_m1.metric("Kemerahan", f"{cv_result['redness_percent']}%")
-                col_m2.metric("Jumlah bercak putih*", cv_result["white_spot_count"])
-                col_m3.metric("Luas bercak putih*", f"{cv_result['white_spot_area_pct']}%")
-                st.caption("*belum dipakai untuk verdict — lihat catatan kalibrasi di bagian bawah.")
+                col_m2.metric("Jumlah bercak putih", cv_result["white_spot_count"])
+                col_m3.metric("Luas bercak putih", f"{cv_result['white_spot_area_pct']}%")
+                st.caption(
+                    f"Kemerahan & bercak putih sama-sama dipakai untuk verdict (lihat kriteria "
+                    f"di bawah). Outline cyan tipis di overlay = area pucat relatif "
+                    f"({cv_result['relative_pale_area_pct']}% dari ROI) — ini yang MASIH murni "
+                    f"referensi visual, bukan kriteria verdict (lihat catatan kalibrasi di bagian bawah)."
+                )
 
                 if reasons:
                     st.markdown("**Kriteria yang terpenuhi:**")
@@ -355,11 +383,16 @@ def main():
                     "Kalau di foto normal area putihnya sudah luas, berarti rentang HSV atau ROI-nya "
                     "masih terlalu longgar dan perlu dipersempit."
                 )
-                col_d1, col_d2, col_d3 = st.columns(3)
+                col_d1, col_d2, col_d3, col_d4 = st.columns(4)
                 col_d1.image(cv_result["red_mask_image"], caption="Mask kemerahan", use_column_width=True)
-                col_d2.image(cv_result["white_mask_image"], caption="Mask bercak putih", use_column_width=True)
+                col_d2.image(cv_result["white_mask_image"], caption="Mask bercak putih (absolut)", use_column_width=True)
+                col_d3.image(
+                    cv_result["relative_pale_mask_image"],
+                    caption="Mask pucat relatif (visual-only, bukan verdict)",
+                    use_column_width=True,
+                )
                 if cv_result["roi_mask_image"] is not None:
-                    col_d3.image(cv_result["roi_mask_image"], caption="ROI (area yang dianalisis)", use_column_width=True)
+                    col_d4.image(cv_result["roi_mask_image"], caption="ROI (area yang dianalisis)", use_column_width=True)
 
             st.markdown("<br>", unsafe_allow_html=True)
             st.markdown(
