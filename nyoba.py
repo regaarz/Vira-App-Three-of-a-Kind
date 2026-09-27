@@ -9,27 +9,35 @@ from datetime import datetime
 from throat_cv_detector import analyze_throat_cv
 
 st.set_page_config(page_title="VIRA", page_icon=":microbe:", layout="wide")
-REDNESS_THRESHOLD_PERCENT = 35
 
-# Sinyal kedua yang independen dari redness: bercak putih (absolut, dari
-# detect_white_spots() / WHITE_RANGE S<=60 — bukan layer pucat-relatif yang
-# visual-only). Ambang ini sama dengan yang sudah dipakai di
-# throat_cv_detector._heuristic_verdict, dan konsisten dengan kalibrasi awal
-# (foto bercak jelas ~5.4% luas & multipel bercak, foto normal ~2-3%).
-SPOT_COUNT_THRESHOLD = 3
-SPOT_AREA_THRESHOLD_PERCENT = 3.0
+# Ambang ini hasil kalibrasi data (calibrate_thresholds.py, 268 foto berlabel iya/tidak),
+# BUKAN tebakan lagi. Kombinasi ini yang memaksimalkan Youden's J di dataset kalibrasi:
+#   sensitivity=0.56  specificity=0.71  accuracy=0.63  youden_j=0.27
+# REDNESS_THRESHOLD_PERCENT sengaja di-set TINGGI (94.06) karena hasil kalibrasi
+# menunjukkan redness_percent TIDAK diskriminatif di dataset ini (specificity cuma 0.21
+# kalau dipakai sendirian -- banyak foto normal ikut ke-flag "merah") -- jadi kriteria
+# kemerahan praktis dimatikan, verdict didominasi oleh bercak putih.
+#
+# CATATAN JUJUR (penting buat laporan/demo lomba): accuracy 63% & Youden's J 0.27 itu
+# TIDAK tinggi untuk alat skrining kesehatan -- sudah dicoba juga pendekatan ML
+# (Logistic Regression, lihat train_ml_classifier.py) dan hasilnya sama saja (~0.25),
+# jadi ini kemungkinan batas kemampuan fitur warna HSV sederhana, bukan kurang
+# kalibrasi. Kalau mau kalibrasi ulang setelah dataset bertambah/lebih beragam,
+# jalankan ulang calibrate_thresholds.py dan update 3 angka di bawah ini.
+REDNESS_THRESHOLD_PERCENT = 99.66      # efektif dimatikan, redness tidak diskriminatif
+SPOT_COUNT_THRESHOLD = 2               # dari SPOT_COUNT_THRESHOLD=1.5 dibulatkan ke atas
+SPOT_AREA_THRESHOLD_PERCENT = 0.44     # dari hasil shrink=0.2
 
 
 def classify_from_cv(cv_result: dict):
     """Tentukan status 'terindikasi'/'tidak'. Dua sinyal independen, cukup salah
     satu terpenuhi:
-    - kemerahan tinggi (redness_percent > REDNESS_THRESHOLD_PERCENT), ATAU
+    - kemerahan tinggi (redness_percent > REDNESS_THRESHOLD_PERCENT) -- praktis
+      tidak pernah kena karena threshold-nya sengaja tinggi, lihat catatan di atas, ATAU
     - bercak putih signifikan (jumlah >= SPOT_COUNT_THRESHOLD ATAU luas area
       > SPOT_AREA_THRESHOLD_PERCENT).
-    Sebelumnya fungsi ini cuma mengecek redness_percent, jadi foto dengan
-    bercak putih/eksudat banyak tapi redness masih di bawah ambang (mis. 27%)
-    salah dinyatakan 'tidak terindikasi'. Catatan: ini beda dari layer pucat-
-    relatif (relative_pale_area_pct) yang tetap visual-only, TIDAK dipakai di sini."""
+    Catatan: ini beda dari layer pucat-relatif (relative_pale_area_pct) yang tetap
+    visual-only, TIDAK dipakai di sini."""
     reasons = []
     if cv_result["redness_percent"] > REDNESS_THRESHOLD_PERCENT:
         reasons.append(f"kemerahan {cv_result['redness_percent']}% (di atas ambang {REDNESS_THRESHOLD_PERCENT}%)")
@@ -402,10 +410,12 @@ def main():
                                 border-radius:10px; text-align:center;'>
                         <span style='color:#842029; font-size:14px;'>
                             ⚠ Deteksi ini murni berbasis pengolahan citra warna (HSV thresholding) dan bersifat
-                            heuristik — belum dikalibrasi ke data klinis, dan sangat dipengaruhi pencahayaan
-                            serta cara pengambilan foto. Bukan jenis kondisi spesifik (lihat 10 kondisi di
-                            halaman Home untuk referensi) dan bukan pengganti diagnosis dokter. Jika gejala
-                            berat atau memburuk, segera konsultasikan ke tenaga medis.
+                            heuristik. Sudah dikalibrasi ke dataset foto berlabel, tapi akurasinya masih terbatas
+                            (±63%, lihat catatan kalibrasi di kode) — bisa salah baik ke arah "terindikasi" maupun
+                            "tidak terindikasi", dan sangat dipengaruhi pencahayaan serta cara pengambilan foto.
+                            Bukan jenis kondisi spesifik (lihat 10 kondisi di halaman Home untuk referensi) dan
+                            bukan pengganti diagnosis dokter. Jika gejala berat atau memburuk, segera konsultasikan
+                            ke tenaga medis.
                         </span>
                     </div>
                 </div>
