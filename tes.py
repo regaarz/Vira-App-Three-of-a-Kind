@@ -2,7 +2,7 @@ import streamlit as st
 import numpy as np
 import torch
 import torch.nn as nn
-import timm
+import time
 from torchvision import transforms      
 import urllib.request
 import os
