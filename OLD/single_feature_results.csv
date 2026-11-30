@@ -1,0 +1,6 @@
+metric,cutoff,sensitivity,specificity,accuracy,youden_j,tp,fp,tn,fn
+redness_percent,0.075,0.6642,0.5597,0.6119,0.2239,89,59,75,45
+redness_mean_saturation,29.5,0.6194,0.6642,0.6418,0.2836,83,45,89,51
+redness_weighted_score,6.985,0.5299,0.6866,0.6082,0.2164,71,42,92,63
+white_spot_count,11.5,0.5522,0.709,0.6306,0.2612,74,39,95,60
+white_spot_area_pct,4.805,0.5448,0.7015,0.6231,0.2463,73,40,94,61

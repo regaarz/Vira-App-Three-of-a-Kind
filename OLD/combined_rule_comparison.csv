@@ -1,0 +1,4 @@
+redness_metric,redness_threshold,spot_count_threshold,spot_area_threshold,sensitivity,specificity,accuracy,youden_j,tp,fp,tn,fn
+redness_percent,27.32,12.25,8.2625,0.6269,0.6791,0.653,0.306,84,43,91,50
+redness_mean_saturation,37.25,16.3333,12.33,0.6716,0.7015,0.6866,0.3731,90,40,94,44
+redness_weighted_score,7.73,14.2917,12.33,0.7463,0.5746,0.6604,0.3209,100,57,77,34

@@ -27,45 +27,51 @@ def _bgr_to_pil(bgr: np.ndarray) -> Image.Image:
     return Image.fromarray(rgb)
 
 
-def normalize_illumination(bgr_image: np.ndarray, clahe_clip_limit: float = 2.0,
-                            clahe_grid_size: int = 8) -> np.ndarray:
-    """
-    Preprocessing untuk normalisasi kontras/exposure SEBELUM konversi ke HSV.
+def _gray_world_white_balance(bgr_image: np.ndarray) -> np.ndarray:
+    """Koreksi color cast sederhana: asumsikan rata-rata warna di foto seharusnya
+    abu-abu netral (gray-world assumption), lalu skalakan tiap channel B/G/R supaya
+    rata-ratanya seimbang. Menyasar kasus foto dengan nuansa kebiruan/kekuningan
+    dari white balance kamera yang beda-beda, yang bikin warna 'merah radang' atau
+    'putih pucat' asli jadi meleset dari rentang HSV yang sudah dikalibrasi."""
+    result = bgr_image.astype(np.float32)
+    avg_b = float(np.mean(result[:, :, 0]))
+    avg_g = float(np.mean(result[:, :, 1]))
+    avg_r = float(np.mean(result[:, :, 2]))
+    avg_gray = (avg_b + avg_g + avg_r) / 3.0
 
-    CATATAN HASIL EKSPERIMEN: versi awal fungsi ini juga menerapkan gray-world
-    white balance (skala ulang channel R/G/B supaya rata-ratanya abu-abu netral).
-    Setelah dikalibrasi ulang di 268 foto, itu justru MENURUNKAN Youden's J
-    (0.27 -> 0.25) dan menghancurkan redness_percent sebagai fitur diskriminatif
-    (cutoff optimalnya jatuh ke ~0.19%, dari sensitivity/specificity yang jauh
-    lebih lemah). Penyebabnya: gray-world WB mengasumsikan rata-rata warna foto
-    "seharusnya" netral, jadi otomatis meredam channel merah pada foto yang
-    memang didominasi merah (jaringan meradang) — persis sinyal yang mau kita
-    pertahankan. Bagian gray-world WB sudah DIHAPUS karena itu.
+    scale_b = avg_gray / avg_b if avg_b > 1e-6 else 1.0
+    scale_g = avg_gray / avg_g if avg_g > 1e-6 else 1.0
+    scale_r = avg_gray / avg_r if avg_r > 1e-6 else 1.0
 
-    Yang tersisa: CLAHE (adaptive histogram equalization) pada channel V (HSV)
-    SAJA. Ini tidak menyentuh Hue/Saturation sama sekali (basis RED_RANGE /
-    WHITE_RANGE kita).
+    result[:, :, 0] *= scale_b
+    result[:, :, 1] *= scale_g
+    result[:, :, 2] *= scale_r
+    return np.clip(result, 0, 255).astype(np.uint8)
 
-    HASIL KALIBRASI ULANG (268 foto, single-feature Youden's J):
-      - white_spot_count:    0.20 -> 0.31  (membaik, dipakai)
-      - white_spot_area_pct: 0.17 -> 0.31  (membaik, dipakai)
-      - redness_percent:     0.18 -> 0.08  (memburuk parah, specificity jatuh
-                              ke 0.21 — JANGAN dipakai untuk redness)
 
-    Kesimpulan: CLAHE-di-V membantu deteksi bercak putih yang tadinya
-    under-exposed (pucat tapi gelap, gagal lolos WHITE_RANGE V>=180), tapi
-    meratakan variasi Value antar foto yang jadi sinyal diskriminatif redness.
-    Karena itu di analyze_throat_cv(), fungsi ini HANYA dipakai untuk basis
-    detect_white_spots() / detect_relative_pale_regions() — detect_redness()
-    tetap jalan di atas bgr_image ASLI, tanpa fungsi ini.
+def _apply_clahe_brightness(bgr_image: np.ndarray, clip_limit: float = 2.0,
+                            tile_grid_size=(8, 8)) -> np.ndarray:
+    """Normalisasi foto under/over-exposed lewat CLAHE (adaptive histogram
+    equalization) di channel L (lightness) pada ruang warna LAB -- cuma
+    menyeimbangkan terang-gelap, tidak mengubah hue/saturasi, jadi aman dipakai
+    sebelum HSV thresholding."""
+    lab = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
+    l_equalized = clahe.apply(l_channel)
+    lab_equalized = cv2.merge((l_equalized, a_channel, b_channel))
+    return cv2.cvtColor(lab_equalized, cv2.COLOR_LAB2BGR)
 
-    Return: citra BGR ternormalisasi, ukuran & tipe sama seperti input.
-    """
-    hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV)
-    clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=(clahe_grid_size, clahe_grid_size))
-    hsv[:, :, 2] = clahe.apply(hsv[:, :, 2])
-    normalized = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
+def preprocess_for_detection(bgr_image: np.ndarray) -> np.ndarray:
+    """Normalisasi warna & pencahayaan SEBELUM HSV thresholding: gray-world white
+    balance dulu (koreksi color cast), baru CLAHE (koreksi exposure). Cuma dipakai
+    untuk menghitung fitur (redness/white spot/pale) -- overlay tetap digambar di
+    foto ASLI (lihat make_overlay) supaya tampilannya tidak berubah aneh buat user,
+    posisinya tetap align karena preprocessing tidak menggeser piksel, cuma ubah
+    warnanya."""
+    white_balanced = _gray_world_white_balance(bgr_image)
+    normalized = _apply_clahe_brightness(white_balanced)
     return normalized
 
 
@@ -107,61 +113,60 @@ def detect_redness(bgr_image: np.ndarray, roi_mask: np.ndarray = None):
 
     return redness_percent, red_mask
 
-
 def detect_redness_intensity(bgr_image: np.ndarray, roi_mask: np.ndarray = None,
-                              broad_hue_halfwidth: float = 15.0,
-                              weighted_hue_falloff: float = 25.0):
+                              hue_reddish_max: float = 15.0):
     """
-    HIPOTESIS YANG DIUJI: redness_percent (luas area yang lolos cutoff biner
-    RED_RANGE) lemah membedakan sakit vs normal (youden_j~0.08-0.09) kemungkinan
-    karena jaringan mulut/tenggorokan MEMANG merah muda secara alami -- begitu
-    "cukup merah" untuk lolos cutoff, area merah muda normal dan merah pekat
-    radang dihitung SAMA. Dua metrik di bawah ini kontinu (bukan biner luas
-    area), mengukur INTENSITAS/KEPEKATAN merah, bukan luasnya:
+    Dua metrik KONTINU sebagai pelengkap redness_percent (yang mengukur luas area
+    yang lolos cutoff biner RED_RANGE_1/2). redness_percent terbukti lemah secara
+    diskriminatif (Youden's J ~0,09 pada kalibrasi 268 foto) -- salah satu dugaan
+    penyebabnya: jaringan mulut/tenggorokan memang berwarna merah muda secara
+    alami, sehingga banyak foto NORMAL pun punya area luas yang lolos cutoff
+    biner. Masalahnya kemungkinan bukan di LUAS area, tapi di INTENSITAS/kepekatan
+    warna merahnya -- dua metrik di bawah ini mencoba menangkap itu:
 
-    - redness_mean_saturation: rata-rata Saturation piksel yang hue-nya di
-      rentang merah (broad band, tanpa filter S/V ketat seperti RED_RANGE).
-      Radang -> cenderung merah pekat (S tinggi). Normal -> merah muda (S lebih
-      rendah). Kalau tidak ada piksel di rentang hue merah sama sekali, return 0.
-    - redness_weighted_score: tiap piksel di ROI diberi bobot = kedekatan hue-nya
-      ke merah (segitiga, 0 di luar +-weighted_hue_falloff derajat) dikali
-      saturasi ternormalisasi (S/255), lalu dirata-rata ke SELURUH ROI (bukan
-      cuma piksel yang lolos filter hue). Ini gabungan luas+intensitas tanpa
-      threshold biner sama sekali, dan tidak pernah kosong/undefined seperti
-      metrik pertama.
+    1. redness_mean_saturation: di antara piksel yang hue-nya condong merah
+       (H <= hue_reddish_max atau H >= 180-hue_reddish_max, TANPA syarat S/V
+       minimum seperti RED_RANGE), berapa rata-rata saturasinya (dinormalisasi
+       ke skala 0-100). Jaringan sehat (merah muda pudar) diharapkan
+       menghasilkan rata-rata RENDAH; eritema (merah pekat) diharapkan
+       menghasilkan rata-rata TINGGI, meski luas area yang lolos hue mirip.
+    2. redness_weighted_score: rata-rata "bobot kemerahan" seluruh piksel di ROI
+       (bukan cuma yang lolos threshold hue), dihitung dari perkalian kedekatan
+       hue ke merah murni, saturasi, dan value -- soft-weighting kontinu, bukan
+       potongan biner, supaya sensitif terhadap gradasi warna antarpiksel.
 
-    BELUM TERVALIDASI -- ini metrik baru untuk diuji lewat calibrate.py,
-    dibandingkan ke redness_percent yang sudah ada. Kalau salah satu terbukti
-    jauh lebih diskriminatif, baru pertimbangkan menggantikan redness_percent
-    di classify_from_cv / kombinasi threshold.
+    PENTING: kedua metrik ini EKSPERIMENTAL dan belum pernah dikalibrasi ke data
+    nyata sebelumnya -- apakah benar lebih diskriminatif dibanding redness_percent
+    HARUS diuji lewat callibrate.py (lihat hasil single-feature Youden's J-nya)
+    sebelum dipertimbangkan masuk ke classify_from_cv / verdict akhir.
 
-    Return: (redness_mean_saturation, redness_weighted_score) -- keduanya float.
+    Return: (redness_mean_saturation, redness_weighted_score), keduanya skala 0-100.
     """
     hsv = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2HSV).astype(np.float32)
-    h_channel, s_channel = hsv[:, :, 0], hsv[:, :, 1]
+    h_channel, s_channel, v_channel = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     roi_bool = (roi_mask > 0) if roi_mask is not None else np.ones(h_channel.shape, dtype=bool)
 
-    # Jarak hue ke merah (hue OpenCV 0-180 derajat, merah ada di 0 DAN 180 -> wrap)
-    hue_dist = np.minimum(h_channel, 180.0 - h_channel)
-
-    # --- Metrik 1: rata-rata saturation di piksel ber-hue merah (broad band) ---
-    broad_hue_mask = (hue_dist <= broad_hue_halfwidth) & roi_bool
-    if np.any(broad_hue_mask):
-        redness_mean_saturation = float(s_channel[broad_hue_mask].mean())
+    # --- metrik 1: rata-rata saturasi di antara piksel ber-hue kemerahan ---
+    reddish_hue = (h_channel <= hue_reddish_max) | (h_channel >= (180.0 - hue_reddish_max))
+    reddish_in_roi = reddish_hue & roi_bool
+    if np.count_nonzero(reddish_in_roi) > 0:
+        redness_mean_saturation = float(np.mean(s_channel[reddish_in_roi])) / 255.0 * 100.0
     else:
         redness_mean_saturation = 0.0
 
-    # --- Metrik 2: skor kontinu gabungan luas+intensitas, seluruh ROI ---
-    hue_weight = np.clip(1.0 - (hue_dist / weighted_hue_falloff), 0.0, 1.0)
-    pixel_score = hue_weight * (s_channel / 255.0)
-    roi_pixel_count = np.count_nonzero(roi_bool)
-    if roi_pixel_count > 0:
-        redness_weighted_score = float(pixel_score[roi_bool].mean())
+    # --- metrik 2: skor kemerahan soft-weighted di seluruh ROI ---
+    hue_dist_to_red = np.minimum(h_channel, 180.0 - h_channel)  # 0 (merah murni) .. 90 (hue berlawanan)
+    hue_closeness = np.clip(1.0 - (hue_dist_to_red / 90.0), 0.0, 1.0)  # 1 (merah murni) .. 0 (berlawanan)
+    weight = hue_closeness * (s_channel / 255.0) * (v_channel / 255.0)
+
+    if np.count_nonzero(roi_bool) > 0:
+        redness_weighted_score = float(np.mean(weight[roi_bool])) * 100.0
     else:
         redness_weighted_score = 0.0
 
-    return redness_mean_saturation, redness_weighted_score
+    return round(redness_mean_saturation, 2), round(redness_weighted_score, 2)
+
 
 def detect_white_spots(bgr_image: np.ndarray, roi_mask: np.ndarray = None):
     """
@@ -347,33 +352,30 @@ def _heuristic_verdict(redness_percent: float, spot_count: int, spot_area_percen
 
 
 def analyze_throat_cv(pil_image: Image.Image, use_center_roi: bool = True,
-                       roi_shrink_ratio: float = 0.2) -> dict:
+                       apply_preprocessing: bool = True,
+                       roi_shrink_ratio: float = 0.08) -> dict:
     """Fungsi utama — panggil ini dari Streamlit.
 
-    roi_shrink_ratio: seberapa besar pinggiran gambar dibuang sebelum analisis
-    warna (lihat get_roi_mask()). HASIL KALIBRASI di 268 foto (lihat
-    calibrate.py --roi-shrink): kombinasi Youden's J terbaik ada di plateau
-    shrink_ratio 0.2-0.25 (youden_j=0.36, naik dari 0.31 di shrink 0.08 lama),
-    lalu turun tajam di 0.3 (youden_j=0.28). Default diubah dari 0.08 -> 0.2
-    berdasarkan ini. Tetap dibuat jadi parameter (bukan konstanta tetap) supaya
-    bisa diuji ulang lewat calibrate.py --roi-shrink kalau dataset berubah.
-    """
+    apply_preprocessing=True (default): gray-world white balance + CLAHE dulu
+    sebelum HSV thresholding (lihat preprocess_for_detection) -- ditujukan untuk
+    kasus foto dengan color cast/exposure beda-beda yang bikin redness_percent
+    atau white_spot_count meleset dari kalibrasi (0% padahal jaringan tampak
+    merah/pucat jelas di mata manusia). Set False untuk reproduksi perilaku lama
+    (berguna kalau mau bandingkan Youden's J sebelum vs sesudah preprocessing ini
+    lewat callibrate.py --no-preprocessing).
+
+    roi_shrink_ratio (default 0,08, sama seperti default get_roi_mask): rasio
+    pemangkasan pinggiran citra untuk ROI. Diekspos di sini supaya callibrate.py
+    bisa menguji nilai lain (mis. --roi-shrink 0.2) tanpa mengubah kode ini --
+    TAPI nilai selain 0,08 BELUM PERNAH divalidasi di kalibrasi manapun yang
+    sudah dilakukan; jangan cantumkan angka Youden's J untuk ROI selain 0,08 di
+    laporan kecuali benar-benar sudah dijalankan dan dilihat hasilnya sendiri."""
     bgr = _pil_to_bgr(pil_image)
-    roi_mask = get_roi_mask(bgr, shrink_ratio=roi_shrink_ratio) if use_center_roi else None
+    detection_bgr = preprocess_for_detection(bgr) if apply_preprocessing else bgr
+    roi_mask = get_roi_mask(detection_bgr, shrink_ratio=roi_shrink_ratio) if use_center_roi else None
 
-    # Preprocessing dipisah PER FITUR berdasarkan hasil kalibrasi ulang:
-    # - CLAHE-di-V (normalize_illumination) TERBUKTI menaikkan youden_j white_spot_count
-    #   (0.20 -> 0.31) dan white_spot_area_pct (0.17 -> 0.31), jadi dipakai untuk white spot.
-    # - Tapi CLAHE-di-V juga TERBUKTI merusak redness_percent (youden_j turun ke 0.08,
-    #   specificity cuma 0.21) — kemungkinan karena redness bergantung ke Value absolut,
-    #   dan CLAHE meratakan variasi Value antar foto yang justru jadi sinyal diskriminatif.
-    #   Jadi redness tetap pakai `bgr` ASLI, tanpa preprocessing.
-    # Overlay ke user tetap dibuat dari `bgr` asli (lihat make_overlay di bawah),
-    # supaya tampilan foto untuk user tidak berubah warnanya.
-    detection_bgr = normalize_illumination(bgr)
-
-    redness_percent, red_mask = detect_redness(bgr, roi_mask)
-    redness_mean_saturation, redness_weighted_score = detect_redness_intensity(bgr, roi_mask)
+    redness_percent, red_mask = detect_redness(detection_bgr, roi_mask)
+    redness_mean_saturation, redness_weighted_score = detect_redness_intensity(detection_bgr, roi_mask)
     spot_count, spot_area_percent, white_mask, contours = detect_white_spots(detection_bgr, roi_mask)
 
     # Layer visual tambahan (percentile-based, relatif per-foto). TIDAK dipakai di
@@ -385,11 +387,8 @@ def analyze_throat_cv(pil_image: Image.Image, use_center_roi: bool = True,
 
     return {
         "redness_percent": round(redness_percent, 2),
-        # Metrik eksperimental (belum dipakai di verdict/classify) -- lihat
-        # detect_redness_intensity() untuk alasannya. Dikalibrasi lewat calibrate.py
-        # untuk dibandingkan ke redness_percent.
-        "redness_mean_saturation": round(redness_mean_saturation, 2),
-        "redness_weighted_score": round(redness_weighted_score, 4),
+        "redness_mean_saturation": redness_mean_saturation,
+        "redness_weighted_score": redness_weighted_score,
         "white_spot_count": spot_count,
         "white_spot_area_pct": round(spot_area_percent, 2),
         # Info tambahan, murni untuk referensi visual manusia — bukan kriteria verdict.

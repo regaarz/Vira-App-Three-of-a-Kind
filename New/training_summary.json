@@ -1,0 +1,51 @@
+{
+  "chosen_config": "b0_full",
+  "arch": "efficientnet_b0.ra_in1k",
+  "img_size": 224,
+  "mode": "full",
+  "final_epochs": 23,
+  "class_names": [
+    "tidak",
+    "iya"
+  ],
+  "normalize_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "normalize_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "seed": 42,
+  "cv_f1_mean": 0.9431581895193755,
+  "test": {
+    "tanpa_TTA": {
+      "acc": 0.975,
+      "prec": 0.9634146341463414,
+      "sens": 0.9875,
+      "spec": 0.9625,
+      "f1": 0.9753086419753086,
+      "auc": 0.99921875,
+      "tn": 77,
+      "fp": 3,
+      "fn": 1,
+      "tp": 79
+    },
+    "dengan_TTA(flip)": {
+      "acc": 0.975,
+      "prec": 0.9634146341463414,
+      "sens": 0.9875,
+      "spec": 0.9625,
+      "f1": 0.9753086419753086,
+      "auc": 0.99921875,
+      "tn": 77,
+      "fp": 3,
+      "fn": 1,
+      "tp": 79
+    }
+  },
+  "timm_version": "1.0.30",
+  "torch_version": "2.11.0+cu130"
+}

@@ -1,6 +1,8 @@
-streamlit
-streamlit-option-menu
-Pillow
-numpy
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit>=1.36
+streamlit-option-menu>=0.3.12
 torch
-timm
+torchvision
+timm>=0.9
+pillow>=10.0
+numpy>=1.24
