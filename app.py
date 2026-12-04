@@ -1,16 +1,33 @@
 """
 VIRA — Vision-based Identification and Risk Assessment
-Skrining faringitis dari citra orofaring (EfficientNet-B0).
+Skrining faringitis dari citra orofaring: ensembel 5 model + penolak foto non-tenggorokan.
 
 Struktur folder yang diharapkan:
     app.py
+    throat_cv_detector.py          (opsional, pengukuran visual OpenCV)
     requirements.txt
     .streamlit/config.toml
-    Model/pharyngitis_effnet_final.pth
+    models/
+        pharyngitis_effnet_model2.pth
+        pharyngitis_cnn_model.pth
+        pharyngitis_resnet18_model.pth
+        pharyngitis_densenet121_model.pth
+        pharyngitis_knn_model.pkl
+        pharyngitis_scaler.pkl
+        mobilenetv2_100_feature_extractor.pth
     Image/Dashboard.png            (opsional)
     Image/<gambar kondisi>.png     (opsional, untuk halaman Kondisi)
 
 Jalankan:  streamlit run app.py
+
+Pipeline prediksi (disamakan dengan notebook, sel Baru-1 s.d. Baru-6):
+    1. Gatekeeper OOD: rerata jarak kosinus fitur MobileNetV2 ke k tetangga KNN;
+       ambang = persentil ke-97 dari nilai yang sama pada data latih.
+    2. Crop ke kontur merah terbesar (margin 10%).
+    3. Ensembel: rata-rata softmax EfficientNet-B0, CNN custom, ResNet-18,
+       DenseNet-121, ditambah prediksi KNN sebagai one-hot.
+    4. Peluang tertinggi < 0,65 -> "tidak yakin".
+Analisis OpenCV (throat_cv_detector) hanya pelengkap dan TIDAK menentukan label.
 """
 import os
 import time
@@ -22,25 +39,37 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from streamlit_option_menu import option_menu
 
 # ============================================================
-# KONFIGURASI (sesuai Lampiran 5, Tabel L5.2 pada paper)
+# KONFIGURASI
 # ============================================================
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_GLOB = "pharyngitis_effnet_final*.pth"
-MODEL_DIRS = [BASE_DIR / "New", BASE_DIR / "ModelBaru", BASE_DIR / "model", BASE_DIR / "Model", BASE_DIR]
-SUMMARY_FILENAME = "training_summary.json"
+# Folder dicari berurutan; dipakai folder pertama yang berisi ketujuh berkas di bawah.
+MODEL_DIRS = [BASE_DIR / "models", BASE_DIR / "Model", BASE_DIR / "model",
+              BASE_DIR / "New", BASE_DIR / "ModelBaru", BASE_DIR]
+MODEL_FILES = {
+    "effnet": "pharyngitis_effnet_model2.pth",
+    "cnn": "pharyngitis_cnn_model.pth",
+    "resnet18": "pharyngitis_resnet18_model.pth",
+    "densenet121": "pharyngitis_densenet121_model.pth",
+    "knn": "pharyngitis_knn_model.pkl",
+    "scaler": "pharyngitis_scaler.pkl",
+    "mobilenet": "mobilenetv2_100_feature_extractor.pth",
+}
 
 INPUT_SIZE = 224
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-# Urutan kelas keluaran model. Dicari otomatis dari training_summary.json (jika ada
-# daftar kelas di dalamnya). Jika tidak ketemu, dipakai nilai cadangan di bawah.
-# Folder dataset "iya" & "tidak" (urutan alfabet ImageFolder): iya=0, tidak=1  => positif = 0.
-# >>> Jika hasil di aplikasi terbalik, ubah nilai cadangan ini (0 <-> 1). <<<
-FALLBACK_POSITIVE_INDEX = 0
-POSITIVE_WORDS = ("iya", "yes", "pharyngitis", "faringitis", "positif", "positive")
-NEGATIVE_WORDS = ("tidak", "non", "no", "normal", "negatif", "negative")
-CONFIDENCE_THRESHOLD = 0.65  # di bawah ini => "tidak yakin" (Subbab 3.7)
+# Urutan kelas HARUS sama dengan notebook: 0 = tidak, 1 = iya (faringitis).
+# Ensembel menggabungkan KNN sebagai one-hot [tidak, iya], jadi urutan ini tidak boleh dibalik.
+CLASS_NAMES = ["tidak", "iya"]
+POSITIVE_INDEX = 1
+
+CONFIDENCE_THRESHOLD = 0.65   # di bawah ini => "tidak yakin" (sama dengan notebook)
+OOD_PERCENTILE = 97           # persentil ambang penolak foto non-tenggorokan
+CROP_MARGIN = 0.10
+# Cegah artefak dari run lain terpakai diam-diam (versi lama: 329 sampel, k=5).
+EXPECTED_KNN = {"n_samples_fit": 268, "n_neighbors": 7, "metric": "cosine", "weights": "distance"}
+STRICT_KNN_CHECK = True       # ubah ke False bila sengaja memakai KNN dari run lain
 MAX_UPLOAD_MB = 10
 
 # Latar belakang halaman. Ganti BACKGROUND dengan salah satu: "mint", "biru", "krem", "putih"
@@ -56,6 +85,11 @@ BACKGROUNDS = {
              "linear-gradient(180deg,#FBF5EA 0%,#FFFFFF 100%) fixed",
     "putih": "#FFFFFF",
 }
+
+try:  # pengukuran visual OpenCV bersifat opsional
+    from throat_cv_detector import analyze_throat_cv
+except Exception:
+    analyze_throat_cv = None
 
 st.set_page_config(
     page_title="VIRA — Skrining Faringitis",
@@ -225,76 +259,118 @@ st.markdown(APP_CSS.replace("__BG__", BACKGROUNDS.get(BACKGROUND, BACKGROUNDS["m
 
 
 # ============================================================
-# MODEL & INFERENSI
+# MODEL & INFERENSI (pipeline sama dengan notebook)
 # ============================================================
-def find_model_path():
+def find_model_dir():
+    """Kembalikan (folder, berkas_hilang). Folder = None bila tidak ada folder yang lengkap."""
+    best_missing = list(MODEL_FILES.values())
     for d in MODEL_DIRS:
-        if d.is_dir():
-            hits = sorted(d.glob(MODEL_GLOB))
-            if hits:
-                return hits[0]
-    return None
+        if not d.is_dir():
+            continue
+        missing = [f for f in MODEL_FILES.values() if not (d / f).is_file()]
+        if not missing:
+            return d, []
+        best_missing = min(best_missing, missing, key=len)
+    return None, best_missing
 
 
-def _find_class_names(obj):
-    """Cari daftar nama kelas (urut indeks) di JSON, apa pun skemanya."""
-    if isinstance(obj, dict):
-        for key in ("class_names", "classes", "labels", "class_labels"):
-            v = obj.get(key)
-            if isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) for x in v):
-                return v
-        for key in ("class_to_idx", "label_map"):
-            v = obj.get(key)
-            if isinstance(v, dict) and len(v) == 2 and all(isinstance(i, int) for i in v.values()):
-                return [k for k, _ in sorted(v.items(), key=lambda kv: kv[1])]
-        v = obj.get("idx_to_class")
-        if isinstance(v, dict) and len(v) == 2:
-            return [v[k] for k in sorted(v, key=lambda x: int(x))]
-        for v in obj.values():
-            r = _find_class_names(v)
-            if r:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = _find_class_names(v)
-            if r:
-                return r
-    return None
+def _build_timm_classifier(arch, head):
+    import timm
+    import torch.nn as nn
+
+    model = timm.create_model(arch, pretrained=False, num_classes=2)
+    layer = getattr(model, head)
+    setattr(model, head, nn.Sequential(nn.Dropout(0.4), nn.Linear(layer.in_features, 2)))
+    return model
 
 
-@st.cache_data
-def resolve_positive_index(model_dir_str):
-    """Kembalikan (indeks kelas positif, sumber keterangan)."""
-    import json
-    f = Path(model_dir_str) / SUMMARY_FILENAME
+def _build_simple_cnn():
+    """Identik dengan SimpleCNN di notebook (SEL 22)."""
+    import torch.nn as nn
+
+    class SimpleCNN(nn.Module):
+        def __init__(self, num_classes=2):
+            super().__init__()
+            self.features = nn.Sequential(
+                nn.Conv2d(3, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(), nn.MaxPool2d(2),
+                nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(2),
+                nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(), nn.MaxPool2d(2),
+                nn.Conv2d(128, 256, 3, padding=1), nn.BatchNorm2d(256), nn.ReLU(), nn.MaxPool2d(2),
+                nn.Conv2d(256, 256, 3, padding=1), nn.BatchNorm2d(256), nn.ReLU(),
+                nn.AdaptiveAvgPool2d(1),
+            )
+            self.classifier = nn.Sequential(
+                nn.Flatten(),
+                nn.Dropout(0.4),
+                nn.Linear(256, 128),
+                nn.ReLU(),
+                nn.Dropout(0.3),
+                nn.Linear(128, num_classes),
+            )
+
+        def forward(self, x):
+            return self.classifier(self.features(x))
+
+    return SimpleCNN(num_classes=2)
+
+
+def _load_weights(model, path, device):
+    import torch
+
     try:
-        names = _find_class_names(json.loads(f.read_text(encoding="utf-8")))
-    except Exception:
-        names = None
-    if names:
-        low = [n.lower() for n in names]
-        pos = [i for i, n in enumerate(low) if any(w in n for w in POSITIVE_WORDS) and not any(w == n or n.startswith(w) for w in NEGATIVE_WORDS)]
-        if len(pos) == 1:
-            return pos[0], f"dari {SUMMARY_FILENAME}: {names}"
-    return FALLBACK_POSITIVE_INDEX, "nilai cadangan (daftar kelas tidak ditemukan di summary)"
+        state = torch.load(str(path), map_location=device, weights_only=True)
+    except TypeError:  # torch lama tanpa argumen weights_only
+        state = torch.load(str(path), map_location=device)
+    model.load_state_dict(state, strict=True)
+    return model.to(device).eval()
+
+
+def _check_knn(knn):
+    found = {"n_samples_fit": knn.n_samples_fit_, "n_neighbors": knn.n_neighbors,
+             "metric": knn.metric, "weights": knn.weights}
+    if found != EXPECTED_KNN:
+        raise RuntimeError(
+            f"KNN tidak sesuai notebook. Diharapkan {EXPECTED_KNN}, ditemukan {found}. "
+            "Gunakan pharyngitis_knn_model.pkl dan pharyngitis_scaler.pkl dari run notebook yang sama "
+            "(atau set STRICT_KNN_CHECK = False di app.py bila memang disengaja)."
+        )
 
 
 @st.cache_resource(show_spinner="Memuat model VIRA…")
-def load_model(path_str):
-    """EfficientNet-B0 (timm), kepala: Dropout(0,4) + Linear(1280→2) — Lampiran 5."""
+def load_pipeline(model_dir_str):
+    import joblib
     import torch
     import timm
 
+    d = Path(model_dir_str)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
-    model = timm.create_model("efficientnet_b0", pretrained=False, num_classes=2)
-    model.classifier = torch.nn.Sequential(torch.nn.Dropout(0.4), torch.nn.Linear(1280, 2))
-    try:
-        state = torch.load(path_str, map_location="cpu", weights_only=True)
-    except TypeError:  # torch lama tanpa argumen weights_only
-        state = torch.load(path_str, map_location="cpu")
-    model.load_state_dict(state, strict=True)
-    model.eval()
-    return model
+
+    knn = joblib.load(d / MODEL_FILES["knn"])
+    if STRICT_KNN_CHECK:
+        _check_knn(knn)
+    scaler = joblib.load(d / MODEL_FILES["scaler"])
+
+    extractor = timm.create_model("mobilenetv2_100", pretrained=False, num_classes=0)
+    extractor = _load_weights(extractor, d / MODEL_FILES["mobilenet"], device)
+
+    # Ambang OOD dari data latih KNN: jarak ke (k+1) tetangga, buang kolom pertama (diri sendiri),
+    # rata-rata per sampel, lalu persentil ke-97.
+    k = knn.n_neighbors
+    train_dist, _ = knn.kneighbors(knn._fit_X, n_neighbors=k + 1)
+    ood_threshold = float(np.percentile(train_dist[:, 1:].mean(axis=1), OOD_PERCENTILE))
+
+    classifiers = {
+        "EfficientNet-B0": _load_weights(_build_timm_classifier("efficientnet_b0", "classifier"),
+                                         d / MODEL_FILES["effnet"], device),
+        "CNN custom": _load_weights(_build_simple_cnn(), d / MODEL_FILES["cnn"], device),
+        "ResNet-18": _load_weights(_build_timm_classifier("resnet18", "fc"),
+                                   d / MODEL_FILES["resnet18"], device),
+        "DenseNet-121": _load_weights(_build_timm_classifier("densenet121", "classifier"),
+                                      d / MODEL_FILES["densenet121"], device),
+    }
+    return {"classifiers": classifiers, "knn": knn, "scaler": scaler, "extractor": extractor,
+            "ood_threshold": ood_threshold, "device": device}
 
 
 def prepare_image(file_or_image):
@@ -304,34 +380,101 @@ def prepare_image(file_or_image):
     return img.convert("RGB")
 
 
-def preprocess(img):
-    """Resize 224×224 (tanpa mempertahankan rasio) + normalisasi ImageNet — Tabel L5.1/L5.2."""
+def preprocess(img, device):
+    """Resize 224×224 (bilinear, tanpa mempertahankan rasio) + normalisasi ImageNet.
+    Hasilnya sama dengan transforms.Resize -> ToTensor -> Normalize pada notebook."""
     import torch
 
     arr = np.asarray(img.resize((INPUT_SIZE, INPUT_SIZE), Image.BILINEAR), dtype=np.float32) / 255.0
     arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
-    return torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).contiguous()
+    return torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).contiguous().to(device)
 
 
-def predict(model, img, pos_idx):
-    """Kembalikan dict hasil: peluang tiap kelas + keputusan akhir."""
+def crop_to_oral_region(pil_image, margin=CROP_MARGIN):
+    """Sel Baru-4: crop ke kontur merah terbesar + margin. Kembalikan (citra, berhasil?)."""
+    import cv2
+
+    img = np.array(pil_image.convert("RGB"))
+    hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+    mask1 = cv2.inRange(hsv, np.array([0, 30, 60]), np.array([25, 200, 255]))
+    mask2 = cv2.inRange(hsv, np.array([160, 30, 60]), np.array([180, 200, 255]))
+    mask = cv2.bitwise_or(mask1, mask2)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return pil_image, False
+    x, y, w, h = cv2.boundingRect(max(contours, key=cv2.contourArea))
+    H, W = img.shape[:2]
+    mx, my = int(w * margin), int(h * margin)
+    x0, y0 = max(0, x - mx), max(0, y - my)
+    x1, y1 = min(W, x + w + mx), min(H, y + h + my)
+    return Image.fromarray(img[y0:y1, x0:x1]), True
+
+
+def _mobilenet_features(img, models):
     import torch
 
+    x = preprocess(img, models["device"])
+    with torch.no_grad():
+        feat = models["extractor"](x).cpu().numpy()
+    return models["scaler"].transform(feat)
+
+
+def is_valid_throat_image(img, models):
+    """Sel Baru-3: rerata jarak ke k tetangga <= ambang persentil 97."""
+    feat = _mobilenet_features(img, models)
+    dist, _ = models["knn"].kneighbors(feat, n_neighbors=models["knn"].n_neighbors)
+    mean_dist = float(dist.mean())
+    return mean_dist <= models["ood_threshold"], mean_dist
+
+
+def ensemble_probs(img, models):
+    """Sel Baru-5: rata-rata softmax 4 CNN + one-hot KNN. Kembalikan (rata-rata, suara tiap model)."""
+    import torch
+
+    x = preprocess(img, models["device"])
+    probs, votes = [], {}
+    with torch.no_grad():
+        for name, net in models["classifiers"].items():
+            p = torch.softmax(net(x), dim=1).cpu().numpy()[0]
+            probs.append(p)
+            votes[name] = float(p[POSITIVE_INDEX])
+    knn_pred = int(models["knn"].predict(_mobilenet_features(img, models))[0])
+    probs.append(np.array([1.0, 0.0]) if knn_pred == 0 else np.array([0.0, 1.0]))
+    votes["KNN"] = float(knn_pred == POSITIVE_INDEX)
+    return np.mean(probs, axis=0), votes
+
+
+def predict(models, img):
+    """Gatekeeper -> crop -> ensembel -> ambang keyakinan. Pengukuran OpenCV dijalankan sesudahnya."""
     t0 = time.perf_counter()
-    x = preprocess(img)
-    with torch.inference_mode():
-        probs = torch.softmax(model(x), dim=1)[0].numpy().astype(float)
-    elapsed_ms = (time.perf_counter() - t0) * 1000
 
-    p_pos = float(probs[pos_idx])
-    p_neg = float(probs[1 - pos_idx])
+    valid, mean_dist = is_valid_throat_image(img, models)
+    if not valid:
+        return {"status": "rejected", "dist": mean_dist, "thr": models["ood_threshold"],
+                "ms": (time.perf_counter() - t0) * 1000}
+
+    cropped, found = crop_to_oral_region(img)
+    work = cropped if found else img
+    avg, votes = ensemble_probs(work, models)
+    p_pos = float(avg[POSITIVE_INDEX])
+    p_neg = float(avg[1 - POSITIVE_INDEX])
     top = max(p_pos, p_neg)
-
     if top < CONFIDENCE_THRESHOLD:
         status = "unsure"
     else:
         status = "positive" if p_pos >= p_neg else "negative"
-    return {"status": status, "p_pos": p_pos, "p_neg": p_neg, "top": top, "ms": elapsed_ms}
+    ms = (time.perf_counter() - t0) * 1000
+
+    cv_result = None
+    if status in ("positive", "negative") and analyze_throat_cv is not None:
+        try:  # foto UTUH, roi_shrink_ratio=0.2 (kondisi kalibrasi); kegagalan CV tidak menjatuhkan hasil DL
+            cv_result = analyze_throat_cv(img, roi_shrink_ratio=0.2)
+        except Exception:
+            cv_result = None
+
+    return {"status": status, "p_pos": p_pos, "p_neg": p_neg, "top": top, "ms": ms,
+            "votes": votes, "crop_img": work if found else None, "cv": cv_result,
+            "dist": mean_dist, "thr": models["ood_threshold"]}
 
 
 # ============================================================
@@ -366,6 +509,7 @@ def gauge_svg(frac, color):
 
 def render_result(res):
     status = res["status"]
+    show_gauge = True
     if status == "positive":
         cls, big, color = "pos", "Terindikasi faringitis", "#D9482B"
         body = (
@@ -380,28 +524,83 @@ def render_result(res):
             "Citra tidak menunjukkan pola yang mirip faringitis. Hasil ini <b>tidak menyingkirkan</b> "
             "kemungkinan infeksi. Jika keluhan nyeri tenggorokan berlanjut atau memburuk, tetap periksakan diri ke dokter."
         )
-    else:
+    elif status == "unsure":
         cls, big, color = "unk", "Tidak yakin", "#B7791F"
         body = (
             f"Keyakinan model ({res['top']*100:.1f}%) di bawah ambang {CONFIDENCE_THRESHOLD*100:.0f}%, "
             "sehingga aplikasi tidak memberi label. Ulangi pengambilan foto dengan pencahayaan lebih baik "
             "dan area tenggorokan tampak jelas. Bila keluhan ada, konsultasikan ke tenaga kesehatan."
         )
+    else:  # rejected
+        cls, big, color, show_gauge = "unk", "Bukan foto tenggorokan", "#B7791F", False
+        body = (
+            "Gambar tidak terdeteksi sebagai foto mulut/tenggorokan, sehingga tidak dianalisis. "
+            "Unggah foto rongga mulut yang jelas: buka mulut lebar, cahaya terang, dan tenggorokan memenuhi gambar."
+        )
 
+    gauge = f"<div class='v-gauge'>{gauge_svg(res['top'], color)}</div>" if show_gauge else ""
     st.markdown(
         f"<div class='v-result {cls}'><div class='v-result-row'>"
         f"<div class='v-result-text'><div class='tag'>Hasil skrining</div><div class='big'>{big}</div><p>{body}</p></div>"
-        f"<div class='v-gauge'>{gauge_svg(res['top'], color)}</div></div></div>",
+        f"{gauge}</div></div>",
         unsafe_allow_html=True,
     )
+
+    if status == "rejected":
+        st.markdown(
+            f"<div class='v-meta'>Jarak ke data latih {res['dist']:.4f} &gt; ambang {res['thr']:.4f} "
+            f"(persentil {OOD_PERCENTILE}) · waktu proses {res['ms']:.0f} ms</div>",
+            unsafe_allow_html=True,
+        )
+        return
 
     bar("Faringitis", res["p_pos"], "#D9482B")
     bar("Non-faringitis", res["p_neg"], "#0F766E")
     st.markdown(
-        f"<div class='v-meta'>Ambang keyakinan {CONFIDENCE_THRESHOLD:.2f} · waktu proses {res['ms']:.0f} ms "
-        f"· EfficientNet-B0</div>",
+        f"<div class='v-meta'>Ensembel 5 model · ambang keyakinan {CONFIDENCE_THRESHOLD:.2f} "
+        f"· waktu proses {res['ms']:.0f} ms</div>",
         unsafe_allow_html=True,
     )
+
+    with st.expander("🔍 Rincian: suara tiap model & area yang dianalisis"):
+        st.markdown(
+            "<div class='v-meta' style='margin-top:0;'>Peluang faringitis menurut tiap anggota ensembel. "
+            "Hasil akhir adalah rata-rata kelima suara ini.</div>",
+            unsafe_allow_html=True,
+        )
+        for name, v in res["votes"].items():
+            bar(name + (" (suara keras 0/1)" if name == "KNN" else ""), v, "#D9482B" if v >= 0.5 else "#0F766E")
+        if res.get("crop_img") is not None:
+            st.markdown("<div class='v-meta'>Area yang dipotong otomatis (kontur merah terbesar) dan dikirim ke model:</div>",
+                        unsafe_allow_html=True)
+            st.image(res["crop_img"], width=320)
+        else:
+            st.markdown("<div class='v-meta'>Kontur merah tidak ditemukan, sehingga foto utuh yang dianalisis.</div>",
+                        unsafe_allow_html=True)
+
+    render_cv_details(res.get("cv"))
+
+
+def render_cv_details(cv):
+    """Pengukuran visual OpenCV: PELENGKAP, bukan dasar label."""
+    if not cv:
+        return
+    try:
+        with st.expander("📏 Pengukuran visual (OpenCV, pelengkap)"):
+            m1, m2, m3 = st.columns(3)
+            m1.markdown(stat(f"{cv['redness_percent']:.2f}%", "kemerahan", "🔴"), unsafe_allow_html=True)
+            m2.markdown(stat(f"{cv['white_spot_count']}", "jumlah bercak putih", "⚪"), unsafe_allow_html=True)
+            m3.markdown(stat(f"{cv['white_spot_area_pct']:.2f}%", "luas bercak putih", "📐"), unsafe_allow_html=True)
+            if cv.get("overlay_image") is not None:
+                show_image(
+                    cv["overlay_image"],
+                    caption="Kotak hijau = area yang dianalisis · merah = kemerahan · kuning = bercak putih "
+                            "(pantulan cahaya & jaringan pink sudah disaring) · cyan = area pucat relatif.",
+                )
+            st.caption("Angka dan overlay ini hanya pengukuran visual pelengkap. Label di atas berasal dari "
+                       "ensembel model deep learning, bukan dari angka ini.")
+    except Exception:
+        pass  # struktur hasil CV tak terduga: abaikan, jangan jatuhkan hasil utama
 
 
 def urgency_badge(level_text):
@@ -429,11 +628,14 @@ def condition_card(c):
 
 
 def show_image(src, **kwargs):
-    """st.image lebar penuh; kompatibel dengan Streamlit lama (use_column_width) dan baru (use_container_width)."""
-    try:
-        st.image(src, use_container_width=True, **kwargs)
-    except TypeError:
-        st.image(src, use_column_width=True, **kwargs)
+    """st.image lebar penuh; kompatibel dengan Streamlit baru (width='stretch') maupun lama."""
+    for extra in ({"width": "stretch"}, {"use_container_width": True}, {"use_column_width": True}):
+        try:
+            st.image(src, **extra, **kwargs)
+            return
+        except TypeError:
+            continue
+    st.image(src, **kwargs)
 
 
 def section_title(title, sub=None):
@@ -561,10 +763,10 @@ def page_home():
         "<div class='vira-eyebrow'>Skrining awal berbasis AI</div>"
         "<h1><span>VIRA</span></h1>"
         "<p><b>Vision-based Identification and Risk Assessment</b> — foto tenggorokan dari kamera ponsel, "
-        "dianalisis oleh model deep learning untuk membantu mengenali tanda faringitis lebih awal.</p>"
+        "dianalisis oleh ensembel model deep learning untuk membantu mengenali tanda faringitis lebih awal.</p>"
         "<span class='vira-pill'>📱 Cukup peramban &amp; kamera</span>"
-        "<span class='vira-pill'>⚡ Ringan, jalan di CPU</span>"
-        "<span class='vira-pill'>🔎 Hasil transparan</span>"
+        "<span class='vira-pill'>🧠 Ensembel 5 model</span>"
+        "<span class='vira-pill'>🛡️ Menolak foto non-tenggorokan</span>"
         "</div></div>",
         unsafe_allow_html=True,
     )
@@ -592,8 +794,9 @@ def page_home():
     s1.markdown(card("📸", "1 · Foto atau unggah",
                      "Ambil foto rongga mulut–tenggorokan dengan kamera ponsel, atau unggah foto yang sudah ada.", True),
                 unsafe_allow_html=True)
-    s2.markdown(card("🧠", "2 · Analisis model",
-                     "EfficientNet-B0 menghitung peluang <i>faringitis</i> dan <i>non-faringitis</i> dari citra.", True),
+    s2.markdown(card("🧠", "2 · Pemeriksaan &amp; analisis",
+                     "Aplikasi memeriksa dulu apakah foto memang tenggorokan, memotong area mulut, lalu lima "
+                     "komponen model menghitung peluang <i>faringitis</i> dan <i>non-faringitis</i>.", True),
                 unsafe_allow_html=True)
     s3.markdown(card("✅", "3 · Hasil &amp; langkah lanjut",
                      "Anda mendapat hasil beserta peluangnya. Bila model ragu, aplikasi jujur menjawab "
@@ -601,19 +804,18 @@ def page_home():
 
     section_title("Di balik layar")
     k1, k2, k3, k4 = st.columns(4, gap="medium")
-    k1.markdown(stat("EfficientNet-B0", "transfer learning ImageNet", "🧬"), unsafe_allow_html=True)
-    k2.markdown(stat("5,3 jt", "parameter, ringan di CPU", "🪶"), unsafe_allow_html=True)
-    k3.markdown(stat("≈ 38 ms", "per citra (CPU 4 core)", "⚡"), unsafe_allow_html=True)
-    k4.markdown(stat(f"{CONFIDENCE_THRESHOLD:.2f}", "ambang keyakinan “tidak yakin”", "🎯"), unsafe_allow_html=True)
+    k1.markdown(stat("5 komponen", "EfficientNet-B0 · CNN · ResNet-18 · DenseNet-121 · KNN", "🧬"), unsafe_allow_html=True)
+    k2.markdown(stat("Gatekeeper", "penolak foto non-tenggorokan (KNN, persentil 97)", "🛡️"), unsafe_allow_html=True)
+    k3.markdown(stat(f"{CONFIDENCE_THRESHOLD:.2f}", "ambang keyakinan “tidak yakin”", "🎯"), unsafe_allow_html=True)
+    k4.markdown(stat("OpenCV", "ukuran kemerahan &amp; bercak putih (pelengkap)", "📏"), unsafe_allow_html=True)
 
     section_title("Kejujuran soal kinerja")
     callout(
         "warn",
-        "<b>Hasil awal, belum tervalidasi klinis.</b> Model dilatih pada 268 citra dari satu dataset publik. "
-        "Pada audit duplikasi, 69 dari 80 citra pharyngitis uji ternyata berkembar dengan citra latih, sehingga akurasi "
-        "uji 97,5% terlalu optimistis. Pada subset tanpa citra berkembar, akurasi 96,25% dengan hanya 11 citra "
-        "pharyngitis independen, sehingga sensitivitas belum dapat disimpulkan. Perlu pembagian data berbasis pasien "
-        "dan validasi eksternal.",
+        f"<b>Hasil awal, belum tervalidasi klinis.</b> Model dilatih pada dataset publik yang kecil "
+        f"(KNN: {EXPECTED_KNN['n_samples_fit']} citra latih). Akurasi pada data uji dapat terlalu optimistis bila ada "
+        "citra yang berkembar antara data latih dan uji, dan sensitivitas pada kasus faringitis yang benar-benar "
+        "independen belum dapat disimpulkan. Perlu pembagian data berbasis pasien dan validasi eksternal.",
     )
     callout(
         "danger",
@@ -629,21 +831,21 @@ def page_detect():
         unsafe_allow_html=True,
     )
 
-    model_path = find_model_path()
-    if model_path is None:
+    model_dir, missing = find_model_dir()
+    if model_dir is None:
+        listing = "<br>".join(f"• <code>{f}</code>" for f in missing)
         callout(
             "danger",
-            "<b>File model tidak ditemukan.</b> Letakkan <code>pharyngitis_effnet_final.pth</code> di folder "
-            "<code>New/</code> di samping <code>app.py</code>, lalu muat ulang halaman.",
+            "<b>Berkas model belum lengkap.</b> Letakkan berkas berikut di folder <code>models/</code> "
+            f"di samping <code>app.py</code>, lalu muat ulang halaman:<br>{listing}",
         )
         return
     try:
-        model = load_model(str(model_path))
-        pos_idx, pos_src = resolve_positive_index(str(model_path.parent))
+        models = load_pipeline(str(model_dir))
     except ModuleNotFoundError as e:
         callout("danger", f"<b>Library belum terpasang:</b> <code>{e.name}</code>. Jalankan <code>pip install -r requirements.txt</code>.")
         return
-    except Exception as e:  # bobot tidak cocok, file rusak, dll.
+    except Exception as e:  # bobot tidak cocok, KNN salah versi, file rusak, dll.
         callout("danger", f"<b>Model gagal dimuat.</b> <code>{type(e).__name__}: {e}</code>")
         return
 
@@ -652,8 +854,7 @@ def page_detect():
             "- Buka mulut lebar dan ucapkan “aaa”; tenggorokan dan tonsil harus tampak jelas.\n"
             "- Gunakan cahaya terang dan merata (senter ponsel boleh), hindari bayangan dan blur.\n"
             "- Dekatkan kamera secukupnya sehingga rongga mulut memenuhi sebagian besar gambar.\n"
-            "- Hanya foto tenggorokan. Model **tidak dapat mengenali** foto yang bukan tenggorokan "
-            "dan tetap akan memberi hasil."
+            "- Hanya foto tenggorokan. Foto lain (wajah, benda, dsb.) akan ditolak oleh pemeriksa foto otomatis."
         )
 
     left, right = st.columns([1, 1], gap="large")
@@ -699,19 +900,24 @@ def page_detect():
         else:
             with st.spinner("Menganalisis citra…"):
                 try:
-                    res = predict(model, img, pos_idx)
+                    res = predict(models, img)
+                except ModuleNotFoundError as e:
+                    callout("danger", f"<b>Library belum terpasang:</b> <code>{e.name}</code>. "
+                                      "Jalankan <code>pip install -r requirements.txt</code>.")
+                    return
                 except Exception as e:
                     st.error(f"Analisis gagal: {type(e).__name__}: {e}")
                     return
             render_result(res)
 
-    st.caption(f"Kelas positif (faringitis) = indeks {pos_idx} · {pos_src} · model: {model_path.name}")
+    st.caption(f"Folder model: {model_dir.name}/ · ambang penolak foto (persentil {OOD_PERCENTILE}) = "
+               f"{models['ood_threshold']:.4f} · perangkat: {models['device']}")
     st.markdown("<br>", unsafe_allow_html=True)
     callout(
         "info",
         "<b>Privasi:</b> foto diproses di memori selama sesi dan tidak disimpan oleh aplikasi ini. "
-        "<b>Catatan:</b> VIRA tidak membedakan faringitis bakterial dan viral, serta belum memiliki "
-        "pemeriksa citra non-tenggorokan.",
+        "<b>Catatan:</b> VIRA tidak membedakan faringitis bakterial dan viral. Pemeriksa foto otomatis "
+        "hanya perkiraan statistik dan masih bisa keliru.",
     )
 
 
@@ -760,20 +966,33 @@ def page_faq():
     with st.expander("Apa itu VIRA dan apa fungsinya?"):
         st.write(
             "VIRA (Vision-based Identification and Risk Assessment) adalah sistem skrining awal berbasis web yang "
-            "mengklasifikasikan foto tenggorokan menggunakan EfficientNet-B0 menjadi **terindikasi faringitis** atau "
-            "**tidak terindikasi faringitis**. Tujuannya membantu masyarakat mengenali tanda awal, bukan menggantikan dokter."
+            "mengklasifikasikan foto tenggorokan menjadi **terindikasi faringitis** atau **tidak terindikasi faringitis** "
+            "dengan ensembel model deep learning (EfficientNet-B0, CNN custom, ResNet-18, DenseNet-121) dan KNN. "
+            "Tujuannya membantu masyarakat mengenali tanda awal, bukan menggantikan dokter."
+        )
+    with st.expander("Bagaimana cara kerja ensembel?"):
+        st.write(
+            "Setiap foto lebih dulu diperiksa apakah memang foto tenggorokan, lalu area mulut dipotong otomatis. "
+            "Empat jaringan saraf dan satu KNN masing-masing memberi suara, dan hasil akhirnya adalah rata-rata "
+            "kelima suara itu. Rincian suara tiap model bisa dibuka pada halaman Deteksi."
         )
     with st.expander("Apa arti hasil “Tidak yakin”?"):
         st.write(
-            f"Jika peluang tertinggi model di bawah {CONFIDENCE_THRESHOLD:.2f}, aplikasi sengaja tidak memberi label "
-            "dan meminta foto ulang. Pada pengujian, penolakan citra ragu-ragu ini menaikkan akurasi pada citra yang "
-            "diterima, tetapi bukan berarti kemampuan model membaik: citra sulit hanya tidak dinilai."
+            f"Jika peluang tertinggi hasil rata-rata di bawah {CONFIDENCE_THRESHOLD:.2f}, aplikasi sengaja tidak memberi label "
+            "dan meminta foto ulang. Menolak citra ragu-ragu bisa menaikkan akurasi pada citra yang diterima, "
+            "tetapi bukan berarti kemampuan model membaik: citra sulit hanya tidak dinilai."
+        )
+    with st.expander("Apa arti “Bukan foto tenggorokan”?"):
+        st.write(
+            "Sebelum dianalisis, fitur foto dibandingkan dengan foto-foto latih. Jika terlalu jauh berbeda, foto ditolak. "
+            "Foto tenggorokan yang buram, gelap, atau diambil dari sudut tidak biasa kadang ikut ditolak. "
+            "Coba ulangi dengan pencahayaan lebih baik."
         )
     with st.expander("Seberapa akurat VIRA?"):
         st.write(
-            "Pada 160 citra uji, akurasi 97,5%. Namun audit menemukan banyak citra uji berkembar dengan citra latih, sehingga "
-            "angka itu terlalu optimistis. Pada subset tanpa citra berkembar (80 citra), akurasi 96,25%. Karena citra "
-            "pharyngitis independen hanya 11, sensitivitas belum dapat disimpulkan. Validasi eksternal masih diperlukan."
+            "VIRA masih berupa hasil awal yang belum tervalidasi klinis. Dataset latihnya kecil dan berasal dari satu "
+            "sumber publik, sehingga akurasi pada data uji dapat terlalu optimistis, terutama bila ada citra yang "
+            "berkembar antara data latih dan uji. Validasi eksternal berbasis pasien masih diperlukan."
         )
     with st.expander("Apakah hasilnya bisa dijadikan diagnosis?"):
         st.write(
@@ -788,8 +1007,7 @@ def page_faq():
     with st.expander("Foto seperti apa yang cocok?"):
         st.write(
             "Foto tenggorokan dengan mulut terbuka lebar, pencahayaan terang dan merata, fokus tajam. "
-            "Model belum punya pemeriksa citra non-tenggorokan, sehingga foto lain (wajah, benda, dsb.) tetap "
-            "diberi hasil yang tidak bermakna."
+            "Foto lain (wajah, benda, dsb.) akan ditolak oleh pemeriksa foto otomatis."
         )
     with st.expander("Apakah foto saya disimpan?"):
         st.write("Aplikasi ini memproses foto di memori selama sesi dan tidak menyimpannya ke disk atau basis data.")
