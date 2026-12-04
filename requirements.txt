@@ -6,3 +6,6 @@ torchvision
 timm>=0.9
 pillow>=10.0
 numpy>=1.24
+opencv-python-headless
+scikit-learn
+joblib
