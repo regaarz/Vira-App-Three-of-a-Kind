@@ -557,25 +557,18 @@ def render_result(res):
     bar("Faringitis", res["p_pos"], "#D9482B")
     bar("Non-faringitis", res["p_neg"], "#0F766E")
     st.markdown(
-        f"<div class='v-meta'>Ensembel 5 model · ambang keyakinan {CONFIDENCE_THRESHOLD:.2f} "
+        f"<div class='v-meta'>EfficientNet-B0 · ambang keyakinan {CONFIDENCE_THRESHOLD:.2f} "
         f"· waktu proses {res['ms']:.0f} ms</div>",
         unsafe_allow_html=True,
     )
 
-    with st.expander("🔍 Rincian: suara tiap model & area yang dianalisis"):
-        st.markdown(
-            "<div class='v-meta' style='margin-top:0;'>Peluang faringitis menurut tiap anggota ensembel. "
-            "Hasil akhir adalah rata-rata kelima suara ini.</div>",
-            unsafe_allow_html=True,
-        )
-        for name, v in res["votes"].items():
-            bar(name + (" (suara keras 0/1)" if name == "KNN" else ""), v, "#D9482B" if v >= 0.5 else "#0F766E")
+    with st.expander("🔍 Area yang dianalisis"):
         if res.get("crop_img") is not None:
-            st.markdown("<div class='v-meta'>Area yang dipotong otomatis (kontur merah terbesar) dan dikirim ke model:</div>",
+            st.markdown("<div class='v-meta' style='margin-top:0;'>Area yang dipotong otomatis (kontur merah terbesar) dan dikirim ke model:</div>",
                         unsafe_allow_html=True)
             st.image(res["crop_img"], width=320)
         else:
-            st.markdown("<div class='v-meta'>Kontur merah tidak ditemukan, sehingga foto utuh yang dianalisis.</div>",
+            st.markdown("<div class='v-meta' style='margin-top:0;'>Kontur merah tidak ditemukan, sehingga foto utuh yang dianalisis.</div>",
                         unsafe_allow_html=True)
 
     render_cv_details(res.get("cv"))
@@ -598,7 +591,7 @@ def render_cv_details(cv):
                             "(pantulan cahaya & jaringan pink sudah disaring) · cyan = area pucat relatif.",
                 )
             st.caption("Angka dan overlay ini hanya pengukuran visual pelengkap. Label di atas berasal dari "
-                       "ensembel model deep learning, bukan dari angka ini.")
+                       "model deep learning EfficientNet-B0, bukan dari angka ini.")
     except Exception:
         pass  # struktur hasil CV tak terduga: abaikan, jangan jatuhkan hasil utama
 
@@ -763,9 +756,9 @@ def page_home():
         "<div class='vira-eyebrow'>Skrining awal berbasis AI</div>"
         "<h1><span>VIRA</span></h1>"
         "<p><b>Vision-based Identification and Risk Assessment</b> — foto tenggorokan dari kamera ponsel, "
-        "dianalisis oleh ensembel model deep learning untuk membantu mengenali tanda faringitis lebih awal.</p>"
+        "dianalisis oleh model deep learning EfficientNet-B0 untuk membantu mengenali tanda faringitis lebih awal.</p>"
         "<span class='vira-pill'>📱 Cukup peramban &amp; kamera</span>"
-        "<span class='vira-pill'>🧠 Ensembel 5 model</span>"
+        "<span class='vira-pill'>🧠 EfficientNet-B0</span>"
         "<span class='vira-pill'>🛡️ Menolak foto non-tenggorokan</span>"
         "</div></div>",
         unsafe_allow_html=True,
@@ -795,8 +788,8 @@ def page_home():
                      "Ambil foto rongga mulut–tenggorokan dengan kamera ponsel, atau unggah foto yang sudah ada.", True),
                 unsafe_allow_html=True)
     s2.markdown(card("🧠", "2 · Pemeriksaan &amp; analisis",
-                     "Aplikasi memeriksa dulu apakah foto memang tenggorokan, memotong area mulut, lalu lima "
-                     "komponen model menghitung peluang <i>faringitis</i> dan <i>non-faringitis</i>.", True),
+                     "Aplikasi memeriksa dulu apakah foto memang tenggorokan, memotong area mulut, lalu EfficientNet-B0 menghitung "
+                     "peluang <i>faringitis</i> dan <i>non-faringitis</i>.", True),
                 unsafe_allow_html=True)
     s3.markdown(card("✅", "3 · Hasil &amp; langkah lanjut",
                      "Anda mendapat hasil beserta peluangnya. Bila model ragu, aplikasi jujur menjawab "
@@ -804,7 +797,7 @@ def page_home():
 
     section_title("Di balik layar")
     k1, k2, k3, k4 = st.columns(4, gap="medium")
-    k1.markdown(stat("5 komponen", "EfficientNet-B0 · CNN · ResNet-18 · DenseNet-121 · KNN", "🧬"), unsafe_allow_html=True)
+    k1.markdown(stat("EfficientNet-B0", "transfer learning ImageNet", "🧬"), unsafe_allow_html=True)
     k2.markdown(stat("Gatekeeper", "penolak foto non-tenggorokan (KNN, persentil 97)", "🛡️"), unsafe_allow_html=True)
     k3.markdown(stat(f"{CONFIDENCE_THRESHOLD:.2f}", "ambang keyakinan “tidak yakin”", "🎯"), unsafe_allow_html=True)
     k4.markdown(stat("OpenCV", "ukuran kemerahan &amp; bercak putih (pelengkap)", "📏"), unsafe_allow_html=True)
@@ -813,7 +806,7 @@ def page_home():
     callout(
         "warn",
         f"<b>Hasil awal, belum tervalidasi klinis.</b> Model dilatih pada dataset publik yang kecil "
-        f"(KNN: {EXPECTED_KNN['n_samples_fit']} citra latih). Akurasi pada data uji dapat terlalu optimistis bila ada "
+        f"({EXPECTED_KNN['n_samples_fit']} citra latih). Akurasi pada data uji dapat terlalu optimistis bila ada "
         "citra yang berkembar antara data latih dan uji, dan sensitivitas pada kasus faringitis yang benar-benar "
         "independen belum dapat disimpulkan. Perlu pembagian data berbasis pasien dan validasi eksternal.",
     )
@@ -966,33 +959,20 @@ def page_faq():
     with st.expander("Apa itu VIRA dan apa fungsinya?"):
         st.write(
             "VIRA (Vision-based Identification and Risk Assessment) adalah sistem skrining awal berbasis web yang "
-            "mengklasifikasikan foto tenggorokan menjadi **terindikasi faringitis** atau **tidak terindikasi faringitis** "
-            "dengan ensembel model deep learning (EfficientNet-B0, CNN custom, ResNet-18, DenseNet-121) dan KNN. "
-            "Tujuannya membantu masyarakat mengenali tanda awal, bukan menggantikan dokter."
-        )
-    with st.expander("Bagaimana cara kerja ensembel?"):
-        st.write(
-            "Setiap foto lebih dulu diperiksa apakah memang foto tenggorokan, lalu area mulut dipotong otomatis. "
-            "Empat jaringan saraf dan satu KNN masing-masing memberi suara, dan hasil akhirnya adalah rata-rata "
-            "kelima suara itu. Rincian suara tiap model bisa dibuka pada halaman Deteksi."
+            "mengklasifikasikan foto tenggorokan menggunakan EfficientNet-B0 menjadi **terindikasi faringitis** atau "
+            "**tidak terindikasi faringitis**. Tujuannya membantu masyarakat mengenali tanda awal, bukan menggantikan dokter."
         )
     with st.expander("Apa arti hasil “Tidak yakin”?"):
         st.write(
-            f"Jika peluang tertinggi hasil rata-rata di bawah {CONFIDENCE_THRESHOLD:.2f}, aplikasi sengaja tidak memberi label "
-            "dan meminta foto ulang. Menolak citra ragu-ragu bisa menaikkan akurasi pada citra yang diterima, "
-            "tetapi bukan berarti kemampuan model membaik: citra sulit hanya tidak dinilai."
-        )
-    with st.expander("Apa arti “Bukan foto tenggorokan”?"):
-        st.write(
-            "Sebelum dianalisis, fitur foto dibandingkan dengan foto-foto latih. Jika terlalu jauh berbeda, foto ditolak. "
-            "Foto tenggorokan yang buram, gelap, atau diambil dari sudut tidak biasa kadang ikut ditolak. "
-            "Coba ulangi dengan pencahayaan lebih baik."
+            f"Jika peluang tertinggi model di bawah {CONFIDENCE_THRESHOLD:.2f}, aplikasi sengaja tidak memberi label "
+            "dan meminta foto ulang. Pada pengujian, penolakan citra ragu-ragu ini menaikkan akurasi pada citra yang "
+            "diterima, tetapi bukan berarti kemampuan model membaik: citra sulit hanya tidak dinilai."
         )
     with st.expander("Seberapa akurat VIRA?"):
         st.write(
-            "VIRA masih berupa hasil awal yang belum tervalidasi klinis. Dataset latihnya kecil dan berasal dari satu "
-            "sumber publik, sehingga akurasi pada data uji dapat terlalu optimistis, terutama bila ada citra yang "
-            "berkembar antara data latih dan uji. Validasi eksternal berbasis pasien masih diperlukan."
+            "Pada 160 citra uji, akurasi 97,5%. Namun audit menemukan banyak citra uji berkembar dengan citra latih, sehingga "
+            "angka itu terlalu optimistis. Pada subset tanpa citra berkembar (80 citra), akurasi 96,25%. Karena citra "
+            "pharyngitis independen hanya 11, sensitivitas belum dapat disimpulkan. Validasi eksternal masih diperlukan."
         )
     with st.expander("Apakah hasilnya bisa dijadikan diagnosis?"):
         st.write(
@@ -1007,7 +987,8 @@ def page_faq():
     with st.expander("Foto seperti apa yang cocok?"):
         st.write(
             "Foto tenggorokan dengan mulut terbuka lebar, pencahayaan terang dan merata, fokus tajam. "
-            "Foto lain (wajah, benda, dsb.) akan ditolak oleh pemeriksa foto otomatis."
+            "Model belum punya pemeriksa citra non-tenggorokan, sehingga foto lain (wajah, benda, dsb.) tetap "
+            "diberi hasil yang tidak bermakna."
         )
     with st.expander("Apakah foto saya disimpan?"):
         st.write("Aplikasi ini memproses foto di memori selama sesi dan tidak menyimpannya ke disk atau basis data.")
